@@ -60,7 +60,7 @@ def ease(t: float) -> float:
 
 
 def curl(layer: int, bloom: float) -> float:
-    return 0.08 * layer * bloom + 0.14 * math.sin(bloom * math.pi + layer * 0.5)
+    return 0.14 * layer * bloom + 0.18 * math.sin(bloom * math.pi + layer * 0.55)
 
 
 def rotate_yaw(x: float, z: float, yaw: float):
@@ -68,28 +68,34 @@ def rotate_yaw(x: float, z: float, yaw: float):
     return x * ca - z * sa, x * sa + z * ca
 
 
-def along(dist: float, angle: float):
-    return math.sin(angle) * dist, math.cos(angle) * dist
-
-
 def petal(layer: int, i: int, u: float, v: float, bloom: float):
     k, length = LAYERS[layer]
-    phi = 2.0 * math.pi * i / k + layer * 0.07
-    tilt = mix(0.06, 0.30 + layer * 0.21, ease(bloom))
-    a = tilt + curl(layer, bloom) * u
-    width = length * (math.sin(math.pi * u) ** 0.75)
+    phi = 2.0 * math.pi * i / k + layer * 0.42
+    # Раскрытие лепестков в чашу розы (как на видео)
+    open_t = ease(min(1.0, bloom * 1.15))
+    tilt = mix(0.18, 0.42 + layer * 0.14, open_t)
+    a = tilt + curl(layer, open_t) * u
 
-    r_along, y_along = along(u * length, a)
-    offset_v = (v - 0.5) * width
-    x_local = r_along + offset_v * 0.35
-    z_local = offset_v
-    x, z = rotate_yaw(x_local, z_local, phi)
-    y = -0.35 * bloom + y_along - 0.18 * width * (1.0 - v)
+    width = length * (0.45 + 0.75 * math.sin(math.pi * u) ** 0.7)
+    side = (v - 0.5) * 2.0  # -1..1
+    cup = (1.0 - side * side) * 0.28 * length
 
-    # Приблизительная нормаль поверхности лепестка
-    nx = math.cos(phi) * 0.35 + (v - 0.5) * 0.4
-    ny = max(0.15, math.cos(a))
-    nz = math.sin(phi) * 0.35
+    r = (0.12 + 0.95 * u) * length * (0.72 + 0.28 * math.cos(side * math.pi * 0.5))
+    theta = phi + side * (0.78 / max(1.0, k * 0.26))
+
+    x = math.cos(theta) * r * math.sin(a) * 1.55
+    z = math.sin(theta) * r * math.sin(a) * 1.55
+    y = (
+        -0.38 * open_t
+        + (u ** 1.25) * length * math.cos(a) * 1.15
+        - cup * (1.0 - u * 0.4)
+        + 0.08 * math.sin(u * math.pi * 2.0) * open_t
+    )
+
+    # Нормаль для объёмного освещения лепестка
+    nx = math.cos(theta) * 0.55 + side * 0.35
+    ny = max(0.15, math.cos(a) * 0.75 + (1.0 - abs(side)) * 0.35)
+    nz = math.sin(theta) * 0.55
     norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
     return (x, y, z), (nx / norm, ny / norm, nz / norm)
 
@@ -98,80 +104,89 @@ def shade_normal(normal, light=(-0.45, -0.70, 0.55)) -> float:
     nx, ny, nz = normal
     lx, ly, lz = light
     diffuse = max(0.0, nx * lx + ny * ly + nz * lz)
-    rim = ((1.0 - abs(ny)) ** 2) * 0.35
-    return 0.10 + 0.78 * diffuse + rim
+    rim = ((1.0 - abs(ny)) ** 2) * 0.45
+    return min(1.35, 0.22 + 0.85 * diffuse + rim)
 
 
 def pink_shade(val: float):
-    v = max(0.0, min(1.25, val))
-    if v < 0.65:
-        t = v / 0.65
-        return (int(mix(55, 255, t)), int(mix(8, 95, t)), int(mix(42, 185, t)))
-    t = min(1.0, (v - 0.65) / 0.60)
-    return (255, int(mix(95, 252, t)), int(mix(185, 255, t)))
+    v = max(0.0, min(1.35, val))
+    if v < 0.55:
+        t = v / 0.55
+        return (int(mix(95, 235, t)), int(mix(12, 55, t)), int(mix(70, 155, t)))
+    if v < 0.95:
+        t = (v - 0.55) / 0.40
+        return (int(mix(235, 255, t)), int(mix(55, 165, t)), int(mix(155, 225, t)))
+    t = (v - 0.95) / 0.40
+    return (255, int(mix(165, 252, t)), int(mix(225, 255, t)))
 
 
 def project(pt, yaw: float, cols: int, rows: int):
     x, y, z = pt
     rx, rz = rotate_yaw(x, z, yaw)
-    pitch = 0.46
+    pitch = 0.62
     cp, sp = math.cos(pitch), math.sin(pitch)
     ry = y * cp - rz * sp
     rz2 = y * sp + rz * cp
-    dist = 3.1 + rz2
-    if dist <= 0.25:
+    dist = 2.55 + rz2 * 0.35
+    if dist <= 0.3:
         return None
-    scale = min(cols * 0.55, rows * 0.48) / dist
+    # Крупный масштаб: роза занимает ~65–75% ширины кадра
+    scale = min(cols, rows) * 0.62 / dist
     gx = cols * 0.5 + rx * scale
     gy = rows * 0.56 - ry * scale
     return gx, gy, rz2
 
 
-def grid_16x13():
-    for iu in range(16):
-        u = iu / 15.0
-        for iv in range(13):
-            v = iv / 12.0
-            yield u, v
-
-
 def render_bloom_frame(t: float, width: int = 640, height: int = 640) -> Image.Image:
-    cell_w, cell_h = 12, 15
+    cell_w, cell_h = 9, 12
     cols = width // cell_w
     rows = height // cell_h
 
-    font = load_font(14)
-    title_font = load_font(22)
+    font = load_font(12)
+    title_font = load_font(24)
 
-    base = Image.new("RGB", (width, height), (4, 2, 6))
+    base = Image.new("RGB", (width, height), (5, 3, 8))
     draw = ImageDraw.Draw(base)
-    draw.text((width * 0.5 - 64, 20), "для тебя:", fill=(242, 236, 244), font=title_font)
 
-    bloom = ease(t / 0.7) / 4.3
+    title = "для тебя:"
+    bbox = draw.textbbox((0, 0), title, font=title_font)
+    tw = bbox[2] - bbox[0]
+    draw.text(((width - tw) * 0.5, 36), title, fill=(248, 242, 248), font=title_font)
+
+    bloom = ease(min(1.0, t / 8.5))
+    yaw = t * 0.22 + 0.45
+
+    # Собираем плотный облачный массив точек для каждого слоя
     zbuf = [[math.inf for _ in range(cols)] for _ in range(rows)]
     cells = {}
 
     for layer_idx, (k, _) in enumerate(LAYERS):
+        layer_bloom = ease(max(0.0, min(1.0, bloom * 1.25 - layer_idx * 0.07)))
+        if layer_bloom <= 0.02:
+            continue
         for i in range(k):
-            for u, v in grid_16x13():
-                p, normal = petal(layer_idx, i, u, v, bloom)
-                proj = project(p, yaw=t + 0.45, cols=cols, rows=rows)
-                if proj is None:
-                    continue
-                fx, fy, depth = proj
-                x = int(fx)
-                y = int(fy)
-                if not (0 <= x < cols and 0 <= y < rows):
-                    continue
-                if depth < zbuf[y][x]:
-                    zbuf[y][x] = depth
-                    ch = WORD[(x + y * 3) % len(WORD)]
-                    val = shade_normal(normal)
-                    cells[(x, y)] = (ch, val, depth)
+            for iu in range(18):
+                u = iu / 17.0
+                for iv in range(15):
+                    v = iv / 14.0
+                    p, normal = petal(layer_idx, i, u, v, layer_bloom)
+                    proj = project(p, yaw=yaw, cols=cols, rows=rows)
+                    if proj is None:
+                        continue
+                    fx, fy, depth = proj
+                    x = int(fx)
+                    y = int(fy)
+                    if not (2 <= x < cols - 2 and 6 <= y < rows - 2):
+                        continue
+                    if depth < zbuf[y][x]:
+                        zbuf[y][x] = depth
+                        ch = WORD[(x + y * 3) % len(WORD)]
+                        val = shade_normal(normal) + (layer_idx / len(LAYERS)) * 0.15
+                        cells[(x, y)] = (ch, val, depth)
 
-    # Фаза распада после t > 10.6 (как в видео)
+    # Распад на частицы после t > 10.6 (как на видео)
     dissolve = max(0.0, (t - 10.6) / (15.0 - 10.6))
-    rng = random.Random(int(t * 100))
+    rng = random.Random(int(t * 1000))
 
     items = sorted(cells.items(), key=lambda kv: kv[1][2], reverse=True)
     for (x, y), (ch, val, _) in items:
@@ -181,23 +196,25 @@ def render_bloom_frame(t: float, width: int = 640, height: int = 640) -> Image.I
         py = y * cell_h
         shade = val
         if dissolve > 0.0:
-            if rng.random() < dissolve * 0.85:
+            fade = dissolve ** 1.7
+            if rng.random() < min(0.96, fade * 0.95):
                 continue
-            dt = dissolve * 1.7
+            dt = dissolve * 2.2
             vx = 60.0 * dt
-            px += vx * 0.35 + (x - cols * 0.5) * dissolve * 18.0
-            py += math.sin(t * 3.0 + (x + y) * 0.2) * 18.0 * dt + dissolve * 24.0
-            shade = max(0.15, val * (1.0 - dissolve * 0.75))
+            px += vx * 0.45 + (x - cols * 0.5) * dissolve * 16.0
+            py += math.sin(t * 3.0 + (x + y) * 0.2) * 18.0 * dt + dissolve * 28.0
+            shade = max(0.18, val * (1.0 - fade * 0.7))
         draw.text((px, py), ch, fill=pink_shade(shade), font=font)
 
+    # Glow как на видео: radius=5, strength=0.55 поверх базового слоя
     glow = base.filter(ImageFilter.GaussianBlur(radius=5))
     glow_mix = glow.point(lambda p: int(p * 0.55))
-    return ImageChops.lighter(glow_mix, base)
+    return ImageChops.lighter(base, glow_mix)
 
 
 def build_bloom_gif() -> bytes:
     frames = []
-    total_frames = 16
+    total_frames = 18
     for i in range(total_frames):
         t = (i / (total_frames - 1)) * 15.0
         frame = render_bloom_frame(t=t, width=640, height=640)
@@ -209,7 +226,7 @@ def build_bloom_gif() -> bytes:
         format="GIF",
         save_all=True,
         append_images=frames[1:],
-        duration=120,
+        duration=110,
         loop=0,
         optimize=False,
     )
