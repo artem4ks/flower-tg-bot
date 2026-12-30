@@ -54,7 +54,7 @@ def mix(a: float, b: float, t: float) -> float:
     return a + (b - a) * t
 
 
-def ease_out(t: float) -> float:
+def ease(t: float) -> float:
     t = max(0.0, min(1.0, t))
     return 1.0 - (1.0 - t) ** 3
 
@@ -63,125 +63,144 @@ def curl(layer: int, bloom: float) -> float:
     return 0.08 * layer * bloom + 0.14 * math.sin(bloom * math.pi + layer * 0.5)
 
 
-def petal(layer: int, u: float, v: float, bloom: float, yaw: float):
+def rotate_yaw(x: float, z: float, yaw: float):
+    ca, sa = math.cos(yaw), math.sin(yaw)
+    return x * ca - z * sa, x * sa + z * ca
+
+
+def along(dist: float, angle: float):
+    return math.sin(angle) * dist, math.cos(angle) * dist
+
+
+def petal(layer: int, i: int, u: float, v: float, bloom: float):
     k, length = LAYERS[layer]
-    phi = 2.0 * math.pi * (layer % k) / k + layer * 0.07
-    tilt = mix(0.06, 0.30 + layer * 0.21, ease_out(bloom))
+    phi = 2.0 * math.pi * i / k + layer * 0.07
+    tilt = mix(0.06, 0.30 + layer * 0.21, ease(bloom))
     a = tilt + curl(layer, bloom) * u
-    width = length * math.sin(math.pi * u) ** 0.75
-    angle = phi + (v - 0.5) * 1.15 + yaw * 0.45
+    width = length * (math.sin(math.pi * u) ** 0.75)
 
-    radius = (0.15 + 0.85 * u) * length * (0.65 + 0.35 * math.cos((v - 0.5) * math.pi))
-    x = math.cos(angle) * radius
-    z = math.sin(angle) * radius
-    y = -0.35 * bloom + u * length * math.cos(a) * 1.15 - 0.22 * width * (1.0 - v)
-    return (x, y, z), (math.cos(angle) * 0.3, max(0.2, math.cos(a)), math.sin(angle) * 0.3)
+    r_along, y_along = along(u * length, a)
+    offset_v = (v - 0.5) * width
+    x_local = r_along + offset_v * 0.35
+    z_local = offset_v
+    x, z = rotate_yaw(x_local, z_local, phi)
+    y = -0.35 * bloom + y_along - 0.18 * width * (1.0 - v)
+
+    # Приблизительная нормаль поверхности лепестка
+    nx = math.cos(phi) * 0.35 + (v - 0.5) * 0.4
+    ny = max(0.15, math.cos(a))
+    nz = math.sin(phi) * 0.35
+    norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+    return (x, y, z), (nx / norm, ny / norm, nz / norm)
 
 
-def shade_normal(normal) -> float:
+def shade_normal(normal, light=(-0.45, -0.70, 0.55)) -> float:
     nx, ny, nz = normal
-    lx, ly, lz = -0.45, -0.70, 0.55
-    dot = nx * lx + ny * ly + nz * lz
-    diffuse = max(0.0, dot)
-    rim = (1.0 - abs(ny)) ** 2 * 0.35
+    lx, ly, lz = light
+    diffuse = max(0.0, nx * lx + ny * ly + nz * lz)
+    rim = ((1.0 - abs(ny)) ** 2) * 0.35
     return 0.10 + 0.78 * diffuse + rim
 
 
 def pink_shade(val: float):
-    v = max(0.0, min(1.2, val))
+    v = max(0.0, min(1.25, val))
     if v < 0.65:
         t = v / 0.65
         return (int(mix(55, 255, t)), int(mix(8, 95, t)), int(mix(42, 185, t)))
-    t = min(1.0, (v - 0.65) / 0.55)
-    return (255, int(mix(95, 250, t)), int(mix(185, 255, t)))
+    t = min(1.0, (v - 0.65) / 0.60)
+    return (255, int(mix(95, 252, t)), int(mix(185, 255, t)))
 
 
-def project(pt, yaw: float, width: int, height: int):
+def project(pt, yaw: float, cols: int, rows: int):
     x, y, z = pt
-    ca, sa = math.cos(yaw), math.sin(yaw)
-    rx = x * ca - z * sa
-    rz = x * sa + z * ca
-    pitch = 0.48
+    rx, rz = rotate_yaw(x, z, yaw)
+    pitch = 0.46
     cp, sp = math.cos(pitch), math.sin(pitch)
     ry = y * cp - rz * sp
     rz2 = y * sp + rz * cp
-    dist = 3.2 + rz2
+    dist = 3.1 + rz2
     if dist <= 0.25:
         return None
-    scale = min(width, height) * 0.58 / dist
-    sx = width * 0.5 + rx * scale
-    sy = height * 0.55 - ry * scale
-    return sx, sy, rz2
+    scale = min(cols * 0.55, rows * 0.48) / dist
+    gx = cols * 0.5 + rx * scale
+    gy = rows * 0.56 - ry * scale
+    return gx, gy, rz2
 
 
-def render_frame(t: float, width: int = 640, height: int = 640) -> Image.Image:
-    font = load_font(15)
+def grid_16x13():
+    for iu in range(16):
+        u = iu / 15.0
+        for iv in range(13):
+            v = iv / 12.0
+            yield u, v
+
+
+def render_bloom_frame(t: float, width: int = 640, height: int = 640) -> Image.Image:
+    cell_w, cell_h = 12, 15
+    cols = width // cell_w
+    rows = height // cell_h
+
+    font = load_font(14)
+    title_font = load_font(22)
+
     base = Image.new("RGB", (width, height), (4, 2, 6))
     draw = ImageDraw.Draw(base)
+    draw.text((width * 0.5 - 64, 20), "для тебя:", fill=(242, 236, 244), font=title_font)
 
-    # Заголовок вверху, как в видео
-    title_font = load_font(22)
-    draw.text((width * 0.5 - 68, 22), "для тебя:", fill=(245, 235, 245), font=title_font)
+    bloom = ease(t / 0.7) / 4.3
+    zbuf = [[math.inf for _ in range(cols)] for _ in range(rows)]
+    cells = {}
 
-    bloom = ease_out(t / 0.72)
-    dissolve = max(0.0, (t - 0.78) / 0.22)
-    yaw = t * 1.1
-
-    cols = width // 12
-    rows = height // 15
-    zbuf = [[1e9 for _ in range(cols)] for _ in range(rows)]
-    glyphs = []
-
-    for layer_idx in range(len(LAYERS)):
-        layer_bloom = ease_out(bloom * 1.2 - layer_idx * 0.08)
-        if layer_bloom <= 0.01:
-            continue
-        for u_step in range(16):
-            u = u_step / 15.0
-            for v_step in range(13):
-                v = v_step / 12.0
-                pt, normal = petal(layer_idx, u, v, layer_bloom, yaw)
-                proj = project(pt, yaw, width, height)
+    for layer_idx, (k, _) in enumerate(LAYERS):
+        for i in range(k):
+            for u, v in grid_16x13():
+                p, normal = petal(layer_idx, i, u, v, bloom)
+                proj = project(p, yaw=t + 0.45, cols=cols, rows=rows)
                 if proj is None:
                     continue
-                sx, sy, depth = proj
-                gx = int(sx // 12)
-                gy = int(sy // 15)
-                if not (0 <= gx < cols and 0 <= gy < rows):
+                fx, fy, depth = proj
+                x = int(fx)
+                y = int(fy)
+                if not (0 <= x < cols and 0 <= y < rows):
                     continue
-                if depth < zbuf[gy][gx]:
-                    zbuf[gy][gx] = depth
-                    ch = WORD[(gx + gy * 3) % len(WORD)]
+                if depth < zbuf[y][x]:
+                    zbuf[y][x] = depth
+                    ch = WORD[(x + y * 3) % len(WORD)]
                     val = shade_normal(normal)
-                    glyphs.append((depth, gx, gy, sx, sy, ch, val))
+                    cells[(x, y)] = (ch, val, depth)
 
-    glyphs.sort(key=lambda item: item[0], reverse=True)
+    # Фаза распада после t > 10.6 (как в видео)
+    dissolve = max(0.0, (t - 10.6) / (15.0 - 10.6))
     rng = random.Random(int(t * 100))
 
-    for _, gx, gy, sx, sy, ch, val in glyphs:
+    items = sorted(cells.items(), key=lambda kv: kv[1][2], reverse=True)
+    for (x, y), (ch, val, _) in items:
         if ch == " ":
             continue
+        px = x * cell_w
+        py = y * cell_h
+        shade = val
         if dissolve > 0.0:
-            # Разлёт частиц в конце цикла (как в видео)
             if rng.random() < dissolve * 0.85:
                 continue
-            sx += (gx - cols * 0.5) * dissolve * 28.0 + rng.uniform(-10, 10) * dissolve
-            sy += dissolve * 36.0 + math.sin(t * 12 + gx) * 14.0 * dissolve
-            val *= max(0.2, 1.0 - dissolve * 0.7)
-        color = pink_shade(val)
-        draw.text((sx, sy), ch, fill=color, font=font)
+            dt = dissolve * 1.7
+            vx = 60.0 * dt
+            px += vx * 0.35 + (x - cols * 0.5) * dissolve * 18.0
+            py += math.sin(t * 3.0 + (x + y) * 0.2) * 18.0 * dt + dissolve * 24.0
+            shade = max(0.15, val * (1.0 - dissolve * 0.75))
+        draw.text((px, py), ch, fill=pink_shade(shade), font=font)
 
     glow = base.filter(ImageFilter.GaussianBlur(radius=5))
-    glow_dim = glow.point(lambda p: int(p * 0.55))
-    return ImageChops.lighter(glow_dim, base)
+    glow_mix = glow.point(lambda p: int(p * 0.55))
+    return ImageChops.lighter(glow_mix, base)
 
 
 def build_bloom_gif() -> bytes:
     frames = []
-    total_frames = 14
+    total_frames = 16
     for i in range(total_frames):
-        t = i / (total_frames - 1)
-        frame = render_frame(t=t, width=640, height=640)
+        t = (i / (total_frames - 1)) * 15.0
+        frame = render_bloom_frame(t=t, width=640, height=640)
         frames.append(frame.convert("P", palette=Image.ADAPTIVE, colors=256))
 
     buf = io.BytesIO()
@@ -190,7 +209,7 @@ def build_bloom_gif() -> bytes:
         format="GIF",
         save_all=True,
         append_images=frames[1:],
-        duration=115,
+        duration=120,
         loop=0,
         optimize=False,
     )
