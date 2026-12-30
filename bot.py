@@ -6,7 +6,8 @@ from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-
+from aiohttp import web
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 TOKEN = os.getenv("BOT_TOKEN")
 
 bot = Bot(
@@ -65,9 +66,22 @@ async def flower(message: types.Message):
         await asyncio.sleep(0.8)
 
 
-async def main():
-    await dp.start_polling(bot)
+WEBHOOK_PATH = "/webhook"
+BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "https://flower-tg-bot.onrender.com")
+
+
+async def on_startup(bot: Bot) -> None:
+    await bot.set_webhook(f"{BASE_URL}{WEBHOOK_PATH}")
+
+
+def main() -> None:
+    dp.startup.register(on_startup)
+    app = web.Application()
+    SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+    port = int(os.getenv("PORT", "10000"))
+    web.run_app(app, host="0.0.0.0", port=port)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
