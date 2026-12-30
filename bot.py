@@ -1,6 +1,8 @@
+import asyncio
 import io
 import math
 import os
+import random
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
 from aiogram.client.default import DefaultBotProperties
@@ -8,13 +10,13 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import BufferedInputFile
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 TOKEN = os.getenv("BOT_TOKEN")
 WEBHOOK_PATH = "/webhook"
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "https://flower-tg-bot.onrender.com")
 
-PHRASE = "ПОШЛИ В КС "
+WORD = "ПОШЛИ В КС "
 LAYERS = [
     (3, 0.30),
     (4, 0.42),
@@ -25,127 +27,162 @@ LAYERS = [
     (7, 1.00),
 ]
 
+FONT_CANDIDATES = [
+    "DejaVuSansMono-Bold.ttf",
+    "DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+]
+
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
+
+
+def load_font(size: int) -> ImageFont.ImageFont:
+    for path in FONT_CANDIDATES:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
 
 
 def mix(a: float, b: float, t: float) -> float:
     return a + (b - a) * t
 
 
-def ease_out_cubic(t: float) -> float:
+def ease_out(t: float) -> float:
     t = max(0.0, min(1.0, t))
     return 1.0 - (1.0 - t) ** 3
 
 
-def rotate_xy(x: float, y: float, angle: float):
-    ca, sa = math.cos(angle), math.sin(angle)
-    return x * ca - y * sa, x * sa + y * ca
+def curl(layer: int, bloom: float) -> float:
+    return 0.08 * layer * bloom + 0.14 * math.sin(bloom * math.pi + layer * 0.5)
 
 
-def project_point(x: float, y: float, z: float, yaw: float, scale: float, cx: float, cy: float):
-    rx, rz = rotate_xy(x, z, yaw)
-    # Лёгкий наклон камеры сверху для объёма цветка
-    pitch = 0.45
-    ry, rz2 = rotate_xy(y, rz, pitch)
-    dist = 3.4 + rz2
-    if dist <= 0.2:
+def petal(layer: int, u: float, v: float, bloom: float, yaw: float):
+    k, length = LAYERS[layer]
+    phi = 2.0 * math.pi * (layer % k) / k + layer * 0.07
+    tilt = mix(0.06, 0.30 + layer * 0.21, ease_out(bloom))
+    a = tilt + curl(layer, bloom) * u
+    width = length * math.sin(math.pi * u) ** 0.75
+    angle = phi + (v - 0.5) * 1.15 + yaw * 0.45
+
+    radius = (0.15 + 0.85 * u) * length * (0.65 + 0.35 * math.cos((v - 0.5) * math.pi))
+    x = math.cos(angle) * radius
+    z = math.sin(angle) * radius
+    y = -0.35 * bloom + u * length * math.cos(a) * 1.15 - 0.22 * width * (1.0 - v)
+    return (x, y, z), (math.cos(angle) * 0.3, max(0.2, math.cos(a)), math.sin(angle) * 0.3)
+
+
+def shade_normal(normal) -> float:
+    nx, ny, nz = normal
+    lx, ly, lz = -0.45, -0.70, 0.55
+    dot = nx * lx + ny * ly + nz * lz
+    diffuse = max(0.0, dot)
+    rim = (1.0 - abs(ny)) ** 2 * 0.35
+    return 0.10 + 0.78 * diffuse + rim
+
+
+def pink_shade(val: float):
+    v = max(0.0, min(1.2, val))
+    if v < 0.65:
+        t = v / 0.65
+        return (int(mix(55, 255, t)), int(mix(8, 95, t)), int(mix(42, 185, t)))
+    t = min(1.0, (v - 0.65) / 0.55)
+    return (255, int(mix(95, 250, t)), int(mix(185, 255, t)))
+
+
+def project(pt, yaw: float, width: int, height: int):
+    x, y, z = pt
+    ca, sa = math.cos(yaw), math.sin(yaw)
+    rx = x * ca - z * sa
+    rz = x * sa + z * ca
+    pitch = 0.48
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    ry = y * cp - rz * sp
+    rz2 = y * sp + rz * cp
+    dist = 3.2 + rz2
+    if dist <= 0.25:
         return None
-    f = scale / dist
-    return cx + rx * f, cy - ry * f, rz2
+    scale = min(width, height) * 0.58 / dist
+    sx = width * 0.5 + rx * scale
+    sy = height * 0.55 - ry * scale
+    return sx, sy, rz2
 
 
-def shade_color(brightness: float):
-    b = max(0.0, min(1.0, brightness))
-    # От тёмно-бордового к ярко-розовому и белому блику в центре
-    if b < 0.65:
-        t = b / 0.65
-        r = int(mix(45, 255, t))
-        g = int(mix(6, 70, t))
-        b_ch = int(mix(32, 165, t))
-    else:
-        t = (b - 0.65) / 0.35
-        r = 255
-        g = int(mix(70, 245, t))
-        b_ch = int(mix(165, 250, t))
-    return (r, g, b_ch)
+def render_frame(t: float, width: int = 640, height: int = 640) -> Image.Image:
+    font = load_font(15)
+    base = Image.new("RGB", (width, height), (4, 2, 6))
+    draw = ImageDraw.Draw(base)
 
+    # Заголовок вверху, как в видео
+    title_font = load_font(22)
+    draw.text((width * 0.5 - 68, 22), "для тебя:", fill=(245, 235, 245), font=title_font)
 
-def render_bloom_frame(t: float, width: int = 720, height: int = 720, yaw: float = 0.0) -> Image.Image:
-    bloom = ease_out_cubic(t / 0.75)
-    img = Image.new("RGB", (width, height), (5, 3, 7))
-    draw = ImageDraw.Draw(img)
-    font = ImageFont.load_default()
+    bloom = ease_out(t / 0.72)
+    dissolve = max(0.0, (t - 0.78) / 0.22)
+    yaw = t * 1.1
 
-    cx, cy = width * 0.5, height * 0.54
-    scale = min(width, height) * 0.62
+    cols = width // 12
+    rows = height // 15
+    zbuf = [[1e9 for _ in range(cols)] for _ in range(rows)]
+    glyphs = []
 
-    points = []
-    phrase_len = len(PHRASE)
-    idx = 0
-
-    for layer_idx, (petals, radius_factor) in enumerate(LAYERS):
-        layer_bloom = ease_out_cubic((bloom * 1.25) - layer_idx * 0.09)
+    for layer_idx in range(len(LAYERS)):
+        layer_bloom = ease_out(bloom * 1.2 - layer_idx * 0.08)
         if layer_bloom <= 0.01:
             continue
+        for u_step in range(16):
+            u = u_step / 15.0
+            for v_step in range(13):
+                v = v_step / 12.0
+                pt, normal = petal(layer_idx, u, v, layer_bloom, yaw)
+                proj = project(pt, yaw, width, height)
+                if proj is None:
+                    continue
+                sx, sy, depth = proj
+                gx = int(sx // 12)
+                gy = int(sy // 15)
+                if not (0 <= gx < cols and 0 <= gy < rows):
+                    continue
+                if depth < zbuf[gy][gx]:
+                    zbuf[gy][gx] = depth
+                    ch = WORD[(gx + gy * 3) % len(WORD)]
+                    val = shade_normal(normal)
+                    glyphs.append((depth, gx, gy, sx, sy, ch, val))
 
-        for p in range(petals):
-            base_angle = (2.0 * math.pi * p) / petals + layer_idx * 0.35 + yaw * 0.35
-            for u_step in range(14):
-                u = u_step / 13.0
-                for v_step in range(8):
-                    v = v_step / 7.0
+    glyphs.sort(key=lambda item: item[0], reverse=True)
+    rng = random.Random(int(t * 100))
 
-                    # Форма лепестка с чашевидным подъёмом
-                    petal_curve = math.sin(u * math.pi) ** 0.75
-                    r = radius_factor * layer_bloom * (0.22 + 0.78 * u) * (0.65 + 0.35 * math.cos((v - 0.5) * math.pi))
-                    theta = base_angle + (v - 0.5) * (1.15 / max(1, petals * 0.35))
+    for _, gx, gy, sx, sy, ch, val in glyphs:
+        if ch == " ":
+            continue
+        if dissolve > 0.0:
+            # Разлёт частиц в конце цикла (как в видео)
+            if rng.random() < dissolve * 0.85:
+                continue
+            sx += (gx - cols * 0.5) * dissolve * 28.0 + rng.uniform(-10, 10) * dissolve
+            sy += dissolve * 36.0 + math.sin(t * 12 + gx) * 14.0 * dissolve
+            val *= max(0.2, 1.0 - dissolve * 0.7)
+        color = pink_shade(val)
+        draw.text((sx, sy), ch, fill=color, font=font)
 
-                    px = math.cos(theta) * r
-                    pz = math.sin(theta) * r
-                    py = (
-                        -0.45 * layer_bloom
-                        + (u ** 1.45) * 0.95 * layer_bloom
-                        - 0.28 * petal_curve * (1.0 - v)
-                        + 0.12 * math.sin(u * math.pi * 2.0) * layer_bloom
-                    )
-
-                    proj = project_point(px, py, pz, yaw, scale, cx, cy)
-                    if proj is None:
-                        continue
-                    sx, sy, depth = proj
-
-                    # Нормаль/освещение
-                    normal_y = max(0.0, min(1.0, 0.5 + 0.5 * math.cos((v - 0.5) * math.pi)))
-                    rim = (1.0 - abs(v - 0.5) * 2.0) ** 2 * 0.35
-                    brightness = 0.25 + 0.75 * (0.65 * normal_y + rim + 0.2 * u)
-
-                    ch = PHRASE[(idx + int(u_step * 2 + v_step)) % phrase_len]
-                    idx += 1
-                    points.append((depth, sx, sy, ch, brightness))
-
-    # Сортировка от дальних точек к ближним (z-buffer по глубине)
-    points.sort(key=lambda item: item[0], reverse=True)
-
-    for _, sx, sy, ch, brightness in points:
-        if 0 <= sx < width - 10 and 0 <= sy < height - 12:
-            color = shade_color(brightness)
-            draw.text((sx, sy), ch, fill=color, font=font)
-
-    # Неоновый bloom как на видео
-    glow = img.filter(ImageFilter.GaussianBlur(radius=7))
-    result = Image.blend(img, glow, alpha=0.45)
-    return result
+    glow = base.filter(ImageFilter.GaussianBlur(radius=5))
+    glow_dim = glow.point(lambda p: int(p * 0.55))
+    return ImageChops.lighter(glow_dim, base)
 
 
 def build_bloom_gif() -> bytes:
     frames = []
     total_frames = 14
     for i in range(total_frames):
-        progress = i / (total_frames - 1)
-        yaw = progress * 0.9
-        frame = render_bloom_frame(t=progress, width=540, height=540, yaw=yaw)
-        frames.append(frame.convert("P", palette=Image.ADAPTIVE, colors=128))
+        t = i / (total_frames - 1)
+        frame = render_frame(t=t, width=640, height=640)
+        frames.append(frame.convert("P", palette=Image.ADAPTIVE, colors=256))
 
     buf = io.BytesIO()
     frames[0].save(
@@ -153,16 +190,16 @@ def build_bloom_gif() -> bytes:
         format="GIF",
         save_all=True,
         append_images=frames[1:],
-        duration=110,
+        duration=115,
         loop=0,
-        optimize=True,
+        optimize=False,
     )
     return buf.getvalue()
 
 
 async def send_bloom_animation(message: types.Message) -> None:
     status_msg = await message.answer("Раскрываю цветок…")
-    gif_bytes = build_bloom_gif()
+    gif_bytes = await asyncio.to_thread(build_bloom_gif)
     file = BufferedInputFile(gif_bytes, filename="flower.gif")
     await message.answer_animation(animation=file, caption="для тебя:")
     try:
